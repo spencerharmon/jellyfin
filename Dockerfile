@@ -95,7 +95,7 @@ FROM mcr.microsoft.com/dotnet/sdk:${DOTNET_VERSION} AS phantom-plugin-builder
 # Plugin 0.5.7.7 from phantom-library main: playback-outcome zero seeding and
 # OTLP runtime provenance. Verify the published DLL, not just the older metric,
 # with scripts/tests/jellyfin-phantom-zero-seed-probe.test.sh FULL_FORK_SHA.
-ARG PHANTOM_LIBRARY_REF=d9a58ece9e7111f86663efe0c608147c099205a3
+ARG PHANTOM_LIBRARY_REF=7186af027a52f92f667742479db6ba041ac45ef7
 ENV DOTNET_CLI_TELEMETRY_OPTOUT=1
 WORKDIR /phantom
 # jprm (Jellyfin Plugin Repository Manager) produces a correct standalone plugin package; the SDK
