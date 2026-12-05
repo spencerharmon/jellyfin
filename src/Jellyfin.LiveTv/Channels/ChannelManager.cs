@@ -52,6 +52,8 @@ namespace Jellyfin.LiveTv.Channels
         private readonly IProviderManager _providerManager;
         private readonly IMemoryCache _memoryCache;
         private readonly AsyncNonKeyedLocker _resourcePool = new(1);
+        // Serialize persistence with interactive reconciliation, not provider I/O.
+        private readonly AsyncNonKeyedLocker _refreshPool = new(1);
         private readonly JsonSerializerOptions _jsonOptions = JsonDefaults.Options;
         private bool _disposed = false;
 
@@ -627,11 +629,26 @@ namespace Jellyfin.LiveTv.Channels
                 return new QueryResult<BaseItem>();
             }
 
+            var refreshedIds = new HashSet<Guid>();
             foreach (var channel in channels)
             {
-                await RefreshLatestChannelItems(channel, cancellationToken).ConfigureAwait(false);
+                var refreshed = await RefreshLatestChannelItems(channel, cancellationToken).ConfigureAwait(false);
+                refreshedIds.UnionWith(refreshed.Select(i => i.Id));
             }
 
+            if (query.ItemIds.Length > 0)
+            {
+                refreshedIds.IntersectWith(query.ItemIds);
+            }
+
+            // An empty Id filter means *all* items to the repository. Never issue it
+            // for an empty latest page (or a disjoint caller-supplied Id filter).
+            if (refreshedIds.Count == 0)
+            {
+                return new QueryResult<BaseItem>();
+            }
+
+            query.ItemIds = refreshedIds.ToArray();
             query.IsFolder = false;
 
             // hack for trailers, figure out a better way later
@@ -657,34 +674,39 @@ namespace Jellyfin.LiveTv.Channels
             return _libraryManager.GetItemsResult(query);
         }
 
-        private async Task RefreshLatestChannelItems(IChannel channel, CancellationToken cancellationToken)
+        private async Task<IReadOnlyList<BaseItem>> RefreshLatestChannelItems(IChannel channel, CancellationToken cancellationToken)
         {
-            var internalChannel = await GetChannel(channel, cancellationToken).ConfigureAwait(false);
-
-            var query = new InternalItemsQuery
+            cancellationToken.ThrowIfCancellationRequested();
+            if (channel is not ISupportsLatestMedia latest)
             {
-                Parent = internalChannel,
-                EnableTotalRecordCount = false,
-                ChannelIds = new Guid[] { internalChannel.Id }
-            };
+                return Array.Empty<BaseItem>();
+            }
 
-            var result = await GetChannelItemsInternal(query, new Progress<double>(), cancellationToken).ConfigureAwait(false);
+            var internalChannel = GetChannel(GetInternalChannelId(channel.Name))
+                ?? await GetChannel(channel, cancellationToken).ConfigureAwait(false);
 
-            foreach (var item in result.Items)
+            // Latest media is a non-authoritative projection, not a folder snapshot.
+            // Do not share the authoritative folder cache, prune, or expand folders.
+            var items = await latest.GetLatestMedia(new ChannelLatestMediaSearch(), cancellationToken).ConfigureAwait(false);
+            var refreshed = new List<BaseItem>();
+            using (await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false))
             {
-                if (item is Folder folder)
+                foreach (var info in items)
                 {
-                    await GetChannelItemsInternal(
-                        new InternalItemsQuery
-                        {
-                            Parent = folder,
-                            EnableTotalRecordCount = false,
-                            ChannelIds = new Guid[] { internalChannel.Id }
-                        },
-                        new Progress<double>(),
-                        cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    refreshed.Add(await GetChannelItemEntityAsync(
+                        info,
+                        channel,
+                        internalChannel.Id,
+                        internalChannel,
+                        authoritativeParent: false,
+                        forceUpdateParam: false,
+                        forceProbe: false,
+                        cancellationToken).ConfigureAwait(false));
                 }
             }
+
+            return refreshed;
         }
 
         /// <inheritdoc />
@@ -719,6 +741,8 @@ namespace Jellyfin.LiveTv.Channels
             // Not yet sure why this is causing a problem
             query.GroupByPresentationUniqueKey = false;
 
+            using var refreshLock = await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false);
+
             // null if came from cache
             if (itemsResult is not null)
             {
@@ -732,6 +756,9 @@ namespace Jellyfin.LiveTv.Channels
                         channelProvider,
                         channel.Id,
                         parentItem,
+                        authoritativeParent: true,
+                        forceUpdateParam: false,
+                        forceProbe: false,
                         cancellationToken).ConfigureAwait(false)).Id;
                 }
 
@@ -957,11 +984,9 @@ namespace Jellyfin.LiveTv.Channels
             return item;
         }
 
-        private Task<BaseItem> GetChannelItemEntityAsync(ChannelItemInfo info, IChannel channelProvider, Guid internalChannelId, BaseItem parentFolder, CancellationToken cancellationToken)
-            => GetChannelItemEntityAsync(info, channelProvider, internalChannelId, parentFolder, forceUpdateParam: false, forceProbe: false, cancellationToken);
-
-        private async Task<BaseItem> GetChannelItemEntityAsync(ChannelItemInfo info, IChannel channelProvider, Guid internalChannelId, BaseItem parentFolder, bool forceUpdateParam, bool forceProbe, CancellationToken cancellationToken)
+        private async Task<BaseItem> GetChannelItemEntityAsync(ChannelItemInfo info, IChannel channelProvider, Guid internalChannelId, BaseItem parentFolder, bool authoritativeParent, bool forceUpdateParam, bool forceProbe, CancellationToken cancellationToken)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var parentFolderId = parentFolder.Id;
 
             BaseItem item;
@@ -996,6 +1021,18 @@ namespace Jellyfin.LiveTv.Channels
                     => GetItemById<Trailer>(info.Id, channelProvider.Name, out isNew),
                     _ => GetItemById<Video>(info.Id, channelProvider.Name, out isNew)
                 };
+            }
+
+            // Both latest and IChannelItemRefreshManager reach flattened items via
+            // the root. Keep their live parent; a partial response cannot move an
+            // episode out of its season (or invent a new hierarchy by enumeration).
+            if (!isNew && !authoritativeParent && !item.ParentId.IsEmpty()
+                && !item.ParentId.Equals(internalChannelId)
+                && _libraryManager.GetItemById(item.ParentId) is Folder existingParent
+                && existingParent.ChannelId.Equals(internalChannelId))
+            {
+                parentFolder = existingParent;
+                parentFolderId = existingParent.Id;
             }
 
             var enableMediaProbe = channelProvider is ISupportsMediaProbe;
@@ -1209,6 +1246,7 @@ namespace Jellyfin.LiveTv.Channels
             CancellationToken cancellationToken = default)
         {
             ArgumentException.ThrowIfNullOrEmpty(channelItemExternalId);
+            cancellationToken.ThrowIfCancellationRequested();
             options ??= new ChannelItemRefreshOptions();
 
             var channelEntity = _libraryManager.GetItemById(channelId) as Channel
@@ -1260,6 +1298,8 @@ namespace Jellyfin.LiveTv.Channels
                 return;
             }
 
+            using var refreshLock = await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (options.ForceUpdate || options.ForceProbe)
             {
                 await GetChannelItemEntityAsync(
@@ -1267,6 +1307,7 @@ namespace Jellyfin.LiveTv.Channels
                     provider,
                     channelId,
                     channelEntity,
+                    authoritativeParent: false,
                     forceUpdateParam: options.ForceUpdate,
                     forceProbe: options.ForceProbe,
                     cancellationToken).ConfigureAwait(false);
@@ -1317,6 +1358,7 @@ namespace Jellyfin.LiveTv.Channels
             if (disposing)
             {
                 _resourcePool?.Dispose();
+                _refreshPool.Dispose();
             }
 
             _disposed = true;
