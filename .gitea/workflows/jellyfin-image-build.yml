@@ -69,7 +69,7 @@ jobs:
   # pinned .NET SDK 9 container so nothing depends on a host-installed SDK.
   # ---------------------------------------------------------------------------
   verify:
-    runs-on: ubuntu-latest
+    runs-on: home-one
     container:
       image: mcr.microsoft.com/dotnet/sdk:9.0
       # Egress note: this job restores from api.nuget.org. Outbound HTTPS from the
@@ -124,7 +124,7 @@ jobs:
   # ---------------------------------------------------------------------------
   image:
     needs: verify
-    runs-on: ubuntu-latest
+    runs-on: home-one
     container:
       image: quay.io/podman/stable
       # --privileged: podman needs user/mount namespaces for its rootless internal
