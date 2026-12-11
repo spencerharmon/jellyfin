@@ -40,7 +40,7 @@ namespace Jellyfin.LiveTv.Channels
     /// <summary>
     /// The LiveTV channel manager.
     /// </summary>
-    public class ChannelManager : IChannelManager, IChannelItemRefreshManager, IDisposable
+    public class ChannelManager : IChannelManager, IChannelItemRefreshManager, IChannelCatalogueSyncManager, IDisposable
     {
         private readonly IUserManager _userManager;
         private readonly IUserDataManager _userDataManager;
@@ -303,7 +303,19 @@ namespace Jellyfin.LiveTv.Channels
 
                 try
                 {
-                    await GetChannel(channelInfo, cancellationToken).ConfigureAwait(false);
+                    var channel = await GetChannel(channelInfo, cancellationToken).ConfigureAwait(false);
+                    if (channelInfo is ISupportsCanonicalCatalogue)
+                    {
+                        // Canonical warmup: persist the root catalogue (titles become searchable with
+                        // stable ids). Deeper levels are synced on demand by the provider through
+                        // IChannelCatalogueSyncManager, keeping this task proportional to the root.
+                        var synced = await SyncCanonicalCatalogueAsync(channel.Id, null, false, cancellationToken).ConfigureAwait(false);
+                        _logger.LogInformation(
+                            "Canonical catalogue warmup for {Channel}: {Persisted} persisted, {Removed} removed",
+                            channelInfo.Name,
+                            synced.ItemsPersisted,
+                            synced.ItemsRemoved);
+                    }
                 }
                 catch (OperationCanceledException)
                 {
@@ -722,7 +734,7 @@ namespace Jellyfin.LiveTv.Channels
                 ? channel
                 : _libraryManager.GetItemById(query.ParentId);
 
-            var itemsResult = await GetChannelItems(
+            var (itemsResult, fromCache) = await GetChannelItems(
                 channelProvider,
                 query.User,
                 parentItem is Channel ? null : parentItem.ExternalId,
@@ -730,6 +742,17 @@ namespace Jellyfin.LiveTv.Channels
                 false,
                 cancellationToken)
                 .ConfigureAwait(false);
+
+            if (channelProvider is ISupportsCanonicalCatalogue)
+            {
+                return await GetProjectedChannelItemsInternal(query, channel, channelProvider, parentItem, itemsResult, fromCache, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (fromCache)
+            {
+                // Legacy semantics: a cache hit re-reads the persisted children without consulting the provider.
+                itemsResult = null;
+            }
 
             if (query.ParentId.IsEmpty())
             {
@@ -787,6 +810,181 @@ namespace Jellyfin.LiveTv.Channels
             return _libraryManager.GetItemsResult(query);
         }
 
+        /// <summary>
+        /// Browse for a channel that separates its canonical catalogue from its browse view.
+        /// The provider's folder response is a per-user projection: its members are persisted
+        /// (non-authoritatively, so an existing canonical parent is kept), nothing absent from it is
+        /// deleted, and the repository query is restricted to exactly the projected members on both
+        /// cache miss and cache hit.
+        /// </summary>
+        private async Task<QueryResult<BaseItem>> GetProjectedChannelItemsInternal(
+            InternalItemsQuery query,
+            Channel channel,
+            IChannel channelProvider,
+            BaseItem parentItem,
+            ChannelItemResult projection,
+            bool fromCache,
+            CancellationToken cancellationToken)
+        {
+            var projectedIds = new List<Guid>(projection.Items.Count);
+            if (fromCache)
+            {
+                // Cache hit: no provider call and no writes; derive the stable ids of the cached projection.
+                foreach (var info in projection.Items)
+                {
+                    projectedIds.Add(GetChannelItemId(info, channelProvider.Name));
+                }
+            }
+            else
+            {
+                using var refreshLock = await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false);
+                foreach (var info in projection.Items)
+                {
+                    var entity = await GetChannelItemEntityAsync(
+                        info,
+                        channelProvider,
+                        channel.Id,
+                        parentItem,
+                        authoritativeParent: false,
+                        forceUpdateParam: false,
+                        forceProbe: false,
+                        cancellationToken).ConfigureAwait(false);
+                    projectedIds.Add(entity.Id);
+                }
+            }
+
+            if (query.ItemIds.Length > 0)
+            {
+                projectedIds = projectedIds.Intersect(query.ItemIds).ToList();
+            }
+
+            // An empty ItemIds filter means "everything" to the repository; never issue it.
+            if (projectedIds.Count == 0)
+            {
+                return new QueryResult<BaseItem>(query.StartIndex, 0, Array.Empty<BaseItem>());
+            }
+
+            // The projection is identified by id (a flattened member may keep its canonical
+            // season/series parent), scoped to this channel. User filters/sort/paging still apply.
+            query.ItemIds = projectedIds.Distinct().ToArray();
+            query.ChannelIds = new[] { channel.Id };
+            query.ParentId = Guid.Empty;
+            query.Parent = null;
+            query.GroupByPresentationUniqueKey = false;
+            return _libraryManager.GetItemsResult(query);
+        }
+
+        /// <inheritdoc />
+        public async Task<ChannelCatalogueSyncResult> SyncCanonicalCatalogueAsync(
+            Guid channelId,
+            string externalFolderId,
+            bool recursive,
+            CancellationToken cancellationToken = default)
+        {
+            var channel = GetChannel(channelId)
+                ?? throw new ResourceNotFoundException("Channel " + channelId + " not found");
+            var provider = GetChannelProvider(channel);
+            if (provider is not ISupportsCanonicalCatalogue canonical)
+            {
+                throw new InvalidOperationException("Channel " + channel.Name + " does not implement " + nameof(ISupportsCanonicalCatalogue));
+            }
+
+            BaseItem root = channel;
+            if (!string.IsNullOrEmpty(externalFolderId))
+            {
+                root = _libraryManager.GetItemList(new InternalItemsQuery
+                {
+                    ChannelIds = new[] { channel.Id },
+                    ExternalId = externalFolderId,
+                    IsFolder = true,
+                    Limit = 1
+                }).FirstOrDefault()
+                    ?? throw new ResourceNotFoundException("Channel folder " + externalFolderId + " is not persisted; sync its parent first");
+            }
+
+            var result = new ChannelCatalogueSyncResult();
+            var pending = new Queue<BaseItem>();
+            pending.Enqueue(root);
+            var syncedFolders = new List<BaseItem>();
+            var canonicalIds = new HashSet<Guid>();
+            while (pending.Count > 0)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var folder = pending.Dequeue();
+                var listing = await canonical.GetCanonicalChannelItems(
+                    new InternalChannelItemQuery
+                    {
+                        UserId = Guid.Empty,
+                        FolderId = folder is Channel ? null : folder.ExternalId
+                    },
+                    cancellationToken).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("Channel returned a null canonical listing");
+
+                // Provider I/O stays outside the persistence lock.
+                using (await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false))
+                {
+                    foreach (var info in listing.Items)
+                    {
+                        var entity = await GetChannelItemEntityAsync(
+                            info,
+                            provider,
+                            channel.Id,
+                            folder,
+                            authoritativeParent: true,
+                            forceUpdateParam: false,
+                            forceProbe: false,
+                            cancellationToken).ConfigureAwait(false);
+                        canonicalIds.Add(entity.Id);
+                        result.ItemsPersisted++;
+                        if (recursive && entity is Folder)
+                        {
+                            pending.Enqueue(entity);
+                        }
+                    }
+                }
+
+                syncedFolders.Add(folder);
+                result.FoldersSynced++;
+            }
+
+            // Deliberate removal: only children of a synced folder that no synced canonical
+            // snapshot lists. A record re-homed elsewhere in the synced snapshot is kept.
+            using (await _refreshPool.LockAsync(cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var folder in syncedFolders)
+                {
+                    var existing = _libraryManager.GetItemIds(new InternalItemsQuery
+                    {
+                        ParentId = folder.Id,
+                        ChannelIds = new[] { channel.Id }
+                    });
+                    foreach (var deadId in existing.Where(id => !canonicalIds.Contains(id)).ToArray())
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var deadItem = _libraryManager.GetItemById(deadId);
+                        if (deadItem is null)
+                        {
+                            continue;
+                        }
+
+                        _logger.LogInformation("Removing {Name} ({Id}): absent from the canonical catalogue of channel {Channel}", deadItem.Name, deadId, channel.Name);
+                        _libraryManager.DeleteItem(
+                            deadItem,
+                            new DeleteOptions
+                            {
+                                DeleteFileLocation = false,
+                                DeleteFromExternalProvider = false
+                            },
+                            folder,
+                            false);
+                        result.ItemsRemoved++;
+                    }
+                }
+            }
+
+            return result;
+        }
+
         /// <inheritdoc />
         public async Task<QueryResult<BaseItemDto>> GetChannelItems(InternalItemsQuery query, CancellationToken cancellationToken)
         {
@@ -802,7 +1000,7 @@ namespace Jellyfin.LiveTv.Channels
             return result;
         }
 
-        private async Task<ChannelItemResult> GetChannelItems(
+        private async Task<(ChannelItemResult Result, bool FromCache)> GetChannelItems(
             IChannel channel,
             User user,
             string externalFolderId,
@@ -827,7 +1025,7 @@ namespace Jellyfin.LiveTv.Channels
                             .ConfigureAwait(false);
                         if (cachedResult is not null)
                         {
-                            return null;
+                            return (cachedResult, true);
                         }
                     }
                 }
@@ -853,7 +1051,7 @@ namespace Jellyfin.LiveTv.Channels
                                 .ConfigureAwait(false);
                             if (cachedResult is not null)
                             {
-                                return null;
+                                return (cachedResult, true);
                             }
                         }
                     }
@@ -884,7 +1082,7 @@ namespace Jellyfin.LiveTv.Channels
 
                 await CacheResponse(result, cachePath).ConfigureAwait(false);
 
-                return result;
+                return (result, false);
             }
         }
 
@@ -922,6 +1120,12 @@ namespace Jellyfin.LiveTv.Channels
                 userCacheKey = hasCacheKey.GetCacheKey(userId) ?? string.Empty;
             }
 
+            if (channel is ISupportsCanonicalCatalogue)
+            {
+                // A browse projection is per user: never serve one user's cached view to another.
+                userCacheKey += "-user-" + (userId ?? string.Empty);
+            }
+
             var filename = string.IsNullOrEmpty(externalFolderId) ? "root" : externalFolderId.GetMD5().ToString("N", CultureInfo.InvariantCulture);
             filename += userCacheKey;
 
@@ -952,6 +1156,42 @@ namespace Jellyfin.LiveTv.Channels
             // Increment this as needed to force new downloads
             // Incorporate Name because it's being used to convert channel entity to provider
             return externalId + (channelName ?? string.Empty) + "16";
+        }
+
+        /// <summary>
+        /// Computes the stable BaseItem id <see cref="GetChannelItemEntityAsync"/> assigns to a channel item, without any I/O.
+        /// </summary>
+        private Guid GetChannelItemId(ChannelItemInfo info, string channelName)
+        {
+            Type type;
+            if (info.Type == ChannelItemType.Folder)
+            {
+                type = info.FolderType switch
+                {
+                    ChannelFolderType.MusicAlbum => typeof(MusicAlbum),
+                    ChannelFolderType.MusicArtist => typeof(MusicArtist),
+                    ChannelFolderType.PhotoAlbum => typeof(PhotoAlbum),
+                    ChannelFolderType.Series => typeof(Series),
+                    ChannelFolderType.Season => typeof(Season),
+                    _ => typeof(Folder)
+                };
+            }
+            else if (info.MediaType == ChannelMediaType.Audio)
+            {
+                type = info.ContentType == ChannelMediaContentType.Podcast ? typeof(AudioBook) : typeof(Audio);
+            }
+            else
+            {
+                type = info.ContentType switch
+                {
+                    ChannelMediaContentType.Episode => typeof(Episode),
+                    ChannelMediaContentType.Movie => typeof(Movie),
+                    var x when x == ChannelMediaContentType.Trailer || info.ExtraType == ExtraType.Trailer => typeof(Trailer),
+                    _ => typeof(Video)
+                };
+            }
+
+            return _libraryManager.GetNewItemId(GetIdToHash(info.Id, channelName), type);
         }
 
         private T GetItemById<T>(string idString, string channelName, out bool isNew)

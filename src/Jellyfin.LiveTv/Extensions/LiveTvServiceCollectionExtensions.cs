@@ -33,6 +33,7 @@ public static class LiveTvServiceCollectionExtensions
         services.AddSingleton<ChannelManager>();
         services.AddSingleton<IChannelManager>(sp => sp.GetRequiredService<ChannelManager>());
         services.AddSingleton<IChannelItemRefreshManager>(sp => sp.GetRequiredService<ChannelManager>());
+        services.AddSingleton<IChannelCatalogueSyncManager>(sp => sp.GetRequiredService<ChannelManager>());
         services.AddSingleton<IStreamHelper, StreamHelper>();
         services.AddSingleton<ITunerHostManager, TunerHostManager>();
         services.AddSingleton<IListingsManager, ListingsManager>();
